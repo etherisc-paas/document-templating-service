@@ -1,0 +1,44 @@
+# service.runtime.yaml: runtime manifest of document-processor (schema service-runtime/v1, see etherisc-paas/security docs/service-container-hardening).
+# Declares what varies; the fixed controls (non-root, no capabilities, read-only rootfs, no privileged mode) are applied by the platform.
+# Changing this file changes the runtime posture: it is reviewed like code (CODEOWNERS: platform-services).
+schema: service-runtime/v1
+service: document-processor
+owner: platform-services
+inputs: untrusted            # renders templates from users -> the class that produced the 2026-11 incidents
+exposure: internal           # never routed by the edge; no vhost
+
+image:
+  repository: ghcr.io/etherisc-paas/document-processor
+  base_policy: distro-slim
+
+runtime:
+  user: 10001
+  ports: [8000]
+  tmpfs:
+    - { path: /tmp,       size_mb: 256 }   # tempfile.NamedTemporaryFile (image and html scratch)
+    - { path: /code/temp, size_mb: 256 }   # main.py writes md/html/pdf scratch to ./temp (relative path)
+  limits:
+    memory_mb: 1024
+    cpus: 1.0
+    pids: 256
+
+network:
+  callers: [verde-app, verde-test-app]             # the only services allowed to open connections (other environments extend this list in a reviewed change)
+  dependencies: [gotenberg]                        # PDF conversion, internal HTTP
+  egress: []                                       # untrusted input => no external destinations at all
+
+auth:
+  inbound: bearer                                  # shared secret per caller; network position is not authentication
+
+secrets:
+  - name: caller-tokens
+    purpose: sha256 hashes of the bearer tokens of the declared callers (one line per caller); verification material only
+    rotation_days: 90
+# NOT declared on purpose: MINIO_ACCESS_KEY / MINIO_SECRET_KEY. The deployed instances carry them, the code never reads them
+# (grep of main.py and utils.py finds no MinIO use). Removing them is part of the adoption checklist.
+
+health:
+  path: /health-check
+  port: 8000
+
+waivers: []

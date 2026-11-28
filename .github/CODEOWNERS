@@ -1,0 +1,7 @@
+# Changes to the runtime posture, the build and the deploy path are reviewed by the platform owner.
+/service.runtime.yaml   @christoph2806
+/Dockerfile             @christoph2806
+/deploy/                @christoph2806
+/.github/               @christoph2806
+/security.py            @christoph2806
+/isolation.py           @christoph2806

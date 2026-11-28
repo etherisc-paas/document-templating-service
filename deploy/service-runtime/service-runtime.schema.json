@@ -1,0 +1,156 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://etherisc.com/schemas/service-runtime/v1.json",
+  "title": "service.runtime.yaml (v1)",
+  "description": "Runtime manifest of one service container. Declares only what legitimately varies per service. The fixed controls (non-root, cap_drop ALL, no-new-privileges, read-only root filesystem, no privileged/host namespaces/docker.sock) are NOT knobs here: the platform always applies them.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "service", "owner", "inputs", "exposure", "image", "runtime", "network", "auth", "health"],
+  "properties": {
+    "schema": { "const": "service-runtime/v1" },
+    "service": { "type": "string", "pattern": "^[a-z][a-z0-9-]{1,40}$" },
+    "owner": { "type": "string", "minLength": 2, "description": "Role or team accountable for patching and waivers." },
+    "inputs": {
+      "enum": ["trusted", "untrusted"],
+      "description": "untrusted = the service parses or renders files, templates, URLs or other content that originates outside our trust boundary. Selects the stricter class (SC-U controls)."
+    },
+    "exposure": {
+      "enum": ["internal", "public"],
+      "description": "internal = reachable only from declared callers. public = routed by the edge proxy; only allowed with an explicit edge route reference."
+    },
+    "edge_route": { "type": "string", "description": "Required if exposure=public: id of the edge route." },
+    "image": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["repository"],
+      "properties": {
+        "repository": { "type": "string" },
+        "base_policy": { "enum": ["distro-slim", "distroless", "scratch"], "default": "distro-slim" }
+      },
+      "description": "The digest is injected by the pipeline at deploy time and is never written here."
+    },
+    "runtime": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["user", "ports", "limits"],
+      "properties": {
+        "user": { "type": "integer", "minimum": 10000, "maximum": 65533 },
+        "ports": { "type": "array", "items": { "type": "integer", "minimum": 1024, "maximum": 65535 }, "minItems": 1, "uniqueItems": true },
+        "tmpfs": {
+          "type": "array",
+          "items": {
+            "type": "object", "additionalProperties": false, "required": ["path", "size_mb"],
+            "properties": {
+              "path": { "type": "string", "pattern": "^/(tmp|var/tmp|run|[a-z0-9._/-]+)$" },
+              "size_mb": { "type": "integer", "minimum": 1, "maximum": 4096 }
+            }
+          },
+          "description": "Always mounted rw,noexec,nosuid,nodev."
+        },
+        "volumes": {
+          "type": "array",
+          "items": {
+            "type": "object", "additionalProperties": false, "required": ["name", "path", "mode"],
+            "properties": {
+              "name": { "type": "string" },
+              "path": { "type": "string" },
+              "mode": { "enum": ["ro", "rw"] }
+            }
+          },
+          "description": "Named volumes only. Host-path binds are not expressible."
+        },
+        "limits": {
+          "type": "object", "additionalProperties": false, "required": ["memory_mb", "cpus", "pids"],
+          "properties": {
+            "memory_mb": { "type": "integer", "minimum": 64, "maximum": 32768 },
+            "cpus": { "type": "number", "exclusiveMinimum": 0, "maximum": 16 },
+            "pids": { "type": "integer", "minimum": 16, "maximum": 4096 }
+          }
+        }
+      }
+    },
+    "network": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "callers": { "type": "array", "items": { "type": "string" }, "uniqueItems": true, "description": "Services allowed to open connections to this one." },
+        "dependencies": { "type": "array", "items": { "type": "string" }, "uniqueItems": true, "description": "Internal services this one may call." },
+        "egress": {
+          "type": "array",
+          "items": {
+            "type": "object", "additionalProperties": false, "required": ["host", "port", "reason"],
+            "properties": {
+              "host": { "type": "string" },
+              "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+              "reason": { "type": "string", "minLength": 8 }
+            }
+          },
+          "description": "External destinations via the egress gateway. Default: none. Ports 25, 465, 587 and 2525 are never allowed."
+        }
+      }
+    },
+    "auth": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["inbound"],
+      "properties": {
+        "inbound": { "enum": ["bearer", "mtls", "edge-delegated"], "description": "How the service verifies its callers. 'none' does not exist." }
+      }
+    },
+    "secrets": {
+      "type": "array",
+      "items": {
+        "type": "object", "additionalProperties": false, "required": ["name", "purpose"],
+        "properties": {
+          "name": { "type": "string", "pattern": "^[a-z][a-z0-9_-]{1,60}$" },
+          "purpose": { "type": "string", "minLength": 8 },
+          "rotation_days": { "type": "integer", "minimum": 1, "maximum": 365 }
+        }
+      },
+      "description": "Delivered as files under /run/secrets/<name>. Every secret needs a purpose; a secret the code never reads is a finding."
+    },
+    "health": {
+      "type": "object", "additionalProperties": false, "required": ["path", "port"],
+      "properties": {
+        "path": { "type": "string", "pattern": "^/" },
+        "port": { "type": "integer", "minimum": 1024, "maximum": 65535 }
+      }
+    },
+    "waivers": {
+      "type": "array",
+      "items": {
+        "type": "object", "additionalProperties": false, "required": ["control", "reason", "expires", "approved_by"],
+        "properties": {
+          "control": { "type": "string", "pattern": "^SC-[BU][0-9]{2}$" },
+          "reason": { "type": "string", "minLength": 20 },
+          "expires": { "type": "string", "format": "date" },
+          "approved_by": { "type": "string", "minLength": 2 }
+        }
+      },
+      "description": "Time-boxed exceptions. The checker rejects expired waivers and waivers that run longer than 90 days."
+    }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "exposure": { "const": "public" } }, "required": ["exposure"] },
+      "then": { "required": ["edge_route"] }
+    },
+    {
+      "if": { "properties": { "inputs": { "const": "untrusted" } }, "required": ["inputs"] },
+      "then": {
+        "properties": {
+          "network": { "properties": { "egress": { "maxItems": 0 } } },
+          "secrets": { "maxItems": 1 },
+          "runtime": { "properties": { "volumes": { "maxItems": 0 } } }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "exposure": { "const": "internal" } }, "required": ["exposure"] },
+      "then": {
+        "required": ["network"],
+        "properties": { "network": { "required": ["callers"], "properties": { "callers": { "minItems": 1 } } } }
+      }
+    }
+  ]
+}
