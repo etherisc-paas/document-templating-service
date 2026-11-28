@@ -24,7 +24,7 @@ docker network create --internal $NET >/dev/null
 docker run -d --name gotenberg.web.1 --network $NET --network-alias gotenberg.web "$GOTENBERG" >/dev/null
 mapfile -t OPTS < <(python3 "$TOOL" docker-args "$MANIFEST")
 # shellcheck disable=SC2068
-docker run -d --name document-processor.web.1 --network $NET --network-alias document-processor.web ${OPTS[@]} \
+docker run -d --name document-processor.web.1 ${OPTS[@]} \
   -e GOTENBERG_API_URL=http://gotenberg.web:3000 "$IMAGE" >/dev/null
 
 for i in $(seq 1 60); do
