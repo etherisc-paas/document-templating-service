@@ -14,7 +14,7 @@ h = hashlib.sha256()
 for p in ("$HERE/service-runtime/service_runtime.py", "$HERE/service-runtime/service-runtime.schema.json"):
     h.update(open(p, "rb").read())
 json.dump({
-    "service": "document-processor", "git_sha": os.environ["GITHUB_SHA"], "image_id": ins["Id"], "layers": ins["RootFS"]["Layers"],
+    "service": "document-processor", "git_sha": os.environ["GITHUB_SHA"], "image_ref": "document-processor:ci", "layers": ins["RootFS"]["Layers"],
     "tool_sha256": h.hexdigest(), "run_url": os.environ.get("RUN_URL", ""),
 }, open(sys.argv[1], "w"))
 PY

@@ -553,9 +553,13 @@ def safe_extract(stream, dest: Path) -> None:
             tar.extract(member, dest, filter="data")
 
 
+def build_id(meta: dict) -> str:
+    return hashlib.sha256("\n".join(meta["layers"]).encode()).hexdigest()[:12]
+
+
 def image_tag(app: str, meta: dict) -> str:
     """Unique per build: the same commit rebuilt (weekly lane) must still redeploy. Not labelled for Dokku, so Dokku's cleanup keeps it."""
-    return f"service-runtime/{app}:{meta['git_sha'][:12]}-{meta['image_id'].split(':')[-1][:12]}"
+    return f"service-runtime/{app}:{meta['git_sha'][:12]}-{build_id(meta)}"
 
 
 def dokku_deploy_image(app: str, tag: str) -> None:
@@ -582,16 +586,17 @@ def deploy(app: str, stream, log: Callable[[str], None] = print) -> int:
         if m["service"] != app:
             raise ValueError("manifest service does not match")
         floors = (load_yaml(work / "fast-lane.yaml") or {}).get("floors", {})
-        log(f"deploy {app} git={meta['git_sha'][:12]} image={meta['image_id'][:19]} run={meta.get('run_url','')}")
+        log(f"deploy {app} git={meta['git_sha'][:12]} build={build_id(meta)} run={meta.get('run_url','')}")
+        if not re.fullmatch(r"[a-z0-9][a-z0-9._/-]*:[A-Za-z0-9._-]+", meta.get("image_ref", "")):
+            raise ValueError("bad image_ref in bundle")
         sh(["docker", "load", "-i", str(work / "image.tar")], check=True)
-        _, got_id = sh(["docker", "image", "inspect", "--format", "{{.Id}}", meta["image_id"]], check=True)
-        if got_id.strip() != meta["image_id"]:
-            raise ValueError("loaded image id differs from the bundle metadata")
-        layers = json.loads(sh(["docker", "image", "inspect", meta["image_id"]], check=True)[1])[0]["RootFS"]["Layers"]
-        if layers != meta["layers"]:
+        # Identity is the layer list (diff ids): the image id differs between Docker image stores (classic vs containerd).
+        loaded = json.loads(sh(["docker", "image", "inspect", meta["image_ref"]], check=True)[1])[0]
+        if loaded["RootFS"]["Layers"] != meta["layers"]:
             raise ValueError("image layers differ from the CI build")
+        local_id = loaded["Id"]
         tag = image_tag(app, meta)
-        sh(["docker", "tag", meta["image_id"], tag], check=True)
+        sh(["docker", "tag", local_id, tag], check=True)
         prev_tag = None
         state_meta = STATE_ROOT / app / "meta.json"
         if state_meta.exists():
