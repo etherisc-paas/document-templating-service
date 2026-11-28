@@ -1,19 +1,142 @@
 name: CI
 
+# gate    : every PR and push. Tests, image build, smoke test under the production runtime profile (same conformance check that
+#           gates a deploy), vulnerability scan. `gate` is the single required check.
+# publish : push to develop and the weekly schedule. Pushes the SAME image that passed the gate to GHCR.
+# deploy  : after publish. Ships that image to the host, which applies the runtime profile, deploys, verifies and rolls back on failure.
+# The weekly schedule rebuilds from develop so base-image and OS fixes ship without a code change; a new advisory fails `gate`.
+
 on:
   pull_request:
     branches: [develop, main]
   push:
     branches: [develop]
+  schedule:
+    - cron: '23 3 * * 1'
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   gate:
     name: gate
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - name: Build the image
-        run: docker build -t document-templating-service:ci .
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Install test dependencies
+        run: pip install -r requirements.txt -r requirements-test.txt pyyaml jsonschema
+      - name: Runtime manifest is valid
+        run: python deploy/service-runtime/service_runtime.py validate service.runtime.yaml
+      - name: Hardening and sandbox tests
+        run: python -m pytest -q -p no:cacheprovider tests/test_hardening.py tests/test_sandbox_security.py
+      - name: Build image
+        run: docker build --build-arg REVISION=${{ github.sha }} -t document-processor:ci .
+      - name: Smoke test under the production runtime profile (render a PDF, anonymous rejected, conformance + probe)
+        run: deploy/smoke.sh document-processor:ci
+      - name: Export image
+        run: docker save document-processor:ci -o image.tar
+      - name: Vulnerability scan (fail on fixable High/Critical)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          input: image.tar
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: '1'
+          format: table
+      - name: SBOM (CycloneDX)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          input: image.tar
+          format: cyclonedx
+          output: sbom.cdx.json
+          exit-code: '0'
+      - name: Keep SBOM
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom-${{ github.sha }}
+          path: sbom.cdx.json
+          retention-days: 90
+      - name: Keep the image for publish and deploy
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-${{ github.sha }}
+          path: image.tar
+          retention-days: 3
+          compression-level: 0
+
+  legacy-tests:
+    name: legacy tests (informational)
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements.txt -r requirements-test.txt
+      - name: Full suite (needs Gotenberg and writable fixtures; known failures are tracked, not blocking)
+        run: python -m pytest -q -p no:cacheprovider tests
+
+  publish:
+    name: publish image
+    needs: gate
+    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/develop')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image-${{ github.sha }}
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Push the image that passed the gate
+        id: push
+        run: |
+          docker load -i image.tar
+          REF=ghcr.io/${GITHUB_REPOSITORY,,}/document-processor
+          docker tag document-processor:ci "$REF:sha-${GITHUB_SHA}"
+          docker push "$REF:sha-${GITHUB_SHA}"
+          echo "digest=$(docker inspect --format '{{index .RepoDigests 0}}' "$REF:sha-${GITHUB_SHA}")" >> "$GITHUB_OUTPUT"
+
+  deploy:
+    name: deploy to ${{ vars.DEPLOY_HOST_NAME }}
+    needs: publish
+    runs-on: ubuntu-24.04
+    environment: verde-2
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image-${{ github.sha }}
+      - name: Build the deploy bundle
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: deploy/make-bundle.sh image.tar bundle.tar
+      - name: Deploy (host applies the profile, deploys, verifies, rolls back on failure)
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_HOST_KEY: ${{ secrets.DEPLOY_HOST_KEY }}
+          DEPLOY_HOST: ${{ vars.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ vars.DEPLOY_USER }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key && chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "$DEPLOY_HOST_KEY" > ~/.ssh/known_hosts
+          ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o BatchMode=yes -o ServerAliveInterval=30 \
+              "$DEPLOY_USER@$DEPLOY_HOST" deploy < bundle.tar

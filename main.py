@@ -29,7 +29,15 @@ from pydantic import BaseModel, Json
 from models.schemas import LintOptions, LintResponseFormat, LintResult
 from services.docx_linter import DocxJinjaLinterService
 from services.markdown_formatter import create_lint_report_markdown
-from utils import get_env, remove_temporary_files
+from starlette.background import BackgroundTask
+
+from isolation import run_isolated
+from scratch import new_request_dir, remove_dir, sweep
+from security import AuthAndLimitsMiddleware
+from utils import get_env
+
+# Upload limit for templates (SC-U04); the request-level limit in security.py is slightly higher to leave room for the JSON data.
+MAX_UPLOAD_BYTES = int(float(os.environ.get('MAX_UPLOAD_MB', '25')) * 1024 * 1024)
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
@@ -571,8 +579,10 @@ app = FastAPI(
         New features:
         - DocX Jinja Template Linting: Validate Jinja2 syntax in Word documents
     """,
-    version="1.3.0"
+    version="1.3.0",
+    docs_url=None, redoc_url=None, openapi_url=None,  # SC-B09: no anonymous API documentation
 )
+app.add_middleware(AuthAndLimitsMiddleware)
 
 # Initialize linter service
 linter_service = DocxJinjaLinterService()
@@ -582,13 +592,13 @@ SERVICE_STATUS = {'status': 'Service is healthy !'}
 
 @app.get('/')
 async def livenessprobe():
-    remove_temporary_files()
+    sweep()
     return SERVICE_STATUS
 
 
 @app.get('/health-check')
 async def healthcheck():
-    remove_temporary_files()
+    sweep()
     return SERVICE_STATUS
 
 
@@ -684,7 +694,7 @@ async def lint_docx_template(
             f"Starting linting process for {document.filename} ({file_size} bytes)")
 
         # Perform linting
-        lint_result = await linter_service.lint_docx_file(
+        lint_result = await lint_isolated(
             file_content=file_content,
             filename=document.filename,
             options=options
@@ -737,14 +747,14 @@ async def _generate_lint_pdf_report(lint_result: LintResult, document_name: str,
         markdown_content = create_lint_report_markdown(
             lint_result, document_name, template_data)
 
-        # Ensure temp directory exists
-        os.makedirs('temp', exist_ok=True)
+        # Per-request scratch directory (removed after the response is sent, or on error)
+        report_dir = new_request_dir()
 
         # Create temporary markdown file and HTML wrapper for Gotenberg
         import tempfile
 
         # Create markdown file
-        with tempfile.NamedTemporaryFile(mode='w', suffix='.md', delete=False, dir='temp') as md_file:
+        with tempfile.NamedTemporaryFile(mode='w', suffix='.md', delete=False, dir=report_dir) as md_file:
             md_file.write(markdown_content)
             md_file_path = md_file.name
             md_filename = os.path.basename(md_file_path)
@@ -770,14 +780,14 @@ async def _generate_lint_pdf_report(lint_result: LintResult, document_name: str,
   </body>
 </html>'''
 
-        with tempfile.NamedTemporaryFile(mode='w', suffix='.html', delete=False, dir='temp') as html_file:
+        with tempfile.NamedTemporaryFile(mode='w', suffix='.html', delete=False, dir=report_dir) as html_file:
             html_file.write(html_wrapper)
             html_file_path = html_file.name
 
         # Generate PDF filename
         base_name = os.path.splitext(document_name)[0]
         pdf_filename = f"{base_name}_lint_report.pdf"
-        pdf_file_path = f"temp/{pdf_filename}"
+        pdf_file_path = f"{report_dir}/{pdf_filename}"
 
         # Convert to PDF using Gotenberg
         gotenberg_url = get_env('GOTENBERG_API_URL')
@@ -864,7 +874,8 @@ async def _generate_lint_pdf_report(lint_result: LintResult, document_name: str,
         return FileResponse(
             pdf_file_path,
             media_type='application/pdf',
-            filename=pdf_filename
+            filename=pdf_filename,
+            background=BackgroundTask(remove_dir, report_dir)
         )
 
     except Exception as e:
@@ -876,6 +887,8 @@ async def _generate_lint_pdf_report(lint_result: LintResult, document_name: str,
                 os.unlink(html_file_path)
             if 'pdf_file_path' in locals() and os.path.exists(pdf_file_path):
                 os.unlink(pdf_file_path)
+            if 'report_dir' in locals():
+                remove_dir(report_dir)
         except:
             pass
 
@@ -938,6 +951,94 @@ def validate_json_property_names(data: dict, path: str = "") -> List[str]:
     return invalid_properties
 
 
+def _error_payload(e: DocumentProcessingError) -> Dict[str, Any]:
+    return {"message": e.message, "error_type": e.error_type, "details": e.details}
+
+
+def render_document(job: Dict[str, Any]) -> Dict[str, Any]:
+    """Stages 2-4 of document processing. Runs ONLY inside the isolated worker (see isolation.py)."""
+    file_path, filename = job["file_path"], job["filename"]
+    template_data, images_data, api_undefined_behavior = job["data"], job.get("images"), job.get("undefined_behavior")
+
+    # Stage 2: template loading and image processing
+    try:
+        document = DocxTemplate(file_path)
+        if images_data:
+            processed_images = process_images(images_data, document)
+            context_data = template_data.copy()
+            context_data.update(processed_images)
+        else:
+            context_data = template_data
+    except Exception as e:
+        return {"ok": False, "status": 400, "error": _error_payload(handle_template_error(e, filename))}
+
+    # Stage 3: rendering with configurable undefined behaviour
+    try:
+        undefined_behavior = (api_undefined_behavior if api_undefined_behavior is not None
+                              else os.environ.get("UNDEFINED_BEHAVIOR", "silent")).lower()
+        if undefined_behavior == "debug":
+            undefined_class = DebugChainableUndefined
+        elif undefined_behavior == "silent":
+            undefined_class = SilentChainableUndefined
+        elif undefined_behavior == "property_missing":
+            undefined_class = PropertyMissingChainableUndefined
+        else:
+            undefined_class = StrictUndefined
+
+        context_data_with_objects = {key: convert_dict_to_object(value, undefined_class) for key, value in context_data.items()}
+        jinja_env = build_jinja_env(undefined_class)
+
+        # docxtpl calls jinja2.Template(src_xml) directly, bypassing our environment: patch it for the duration of the render.
+        # Safe here because this process renders exactly one document and exits.
+        import jinja2
+        from jinja2 import Template as OriginalTemplate
+
+        class PatchedTemplate(OriginalTemplate):
+            def __new__(cls, source, environment=None, **kwargs):
+                return super().__new__(cls)
+
+            def __init__(self, source, environment=None, **kwargs):
+                super().__init__(source, environment or jinja_env, **kwargs)
+
+        jinja2.Template = PatchedTemplate
+        try:
+            import docxtpl.template
+            if hasattr(docxtpl.template, 'Template'):
+                docxtpl.template.Template = PatchedTemplate
+        except Exception:
+            pass
+        document.render(context_data_with_objects, jinja_env)
+    except Exception as e:
+        logger.error(f"Template rendering error: {type(e).__name__}: {str(e)}")
+        logger.error(f"Template rendering traceback: {traceback.format_exc()}")
+        return {"ok": False, "status": 400, "error": _error_payload(handle_template_error(e, filename))}
+
+    # Stage 4: save the rendered document over the upload
+    try:
+        document.save(file_path)
+    except Exception as e:
+        return {"ok": False, "status": 500, "error": _error_payload(FileProcessingError(
+            message=f"Failed to save rendered document: {str(e)}", error_type="document_save_error", details={"error": str(e)}))}
+    return {"ok": True}
+
+
+async def lint_document_job(job: Dict[str, Any]) -> Dict[str, Any]:
+    """Lint a document. Runs ONLY inside the isolated worker."""
+    options = LintOptions(**job["options"]) if job.get("options") else None
+    result = await linter_service.lint_docx_file(file_content=base64.b64decode(job["content_b64"]), filename=job["filename"], options=options)
+    return {"ok": True, "result": result.model_dump(mode="json")}
+
+
+async def lint_isolated(file_content: bytes, filename: str, options) -> LintResult:
+    outcome = await run_isolated({
+        "kind": "lint", "content_b64": base64.b64encode(file_content).decode(), "filename": filename,
+        "options": options.model_dump(mode="json") if options is not None else None,
+    })
+    if not outcome.get("ok"):
+        raise RuntimeError(f"linting {outcome.get('kind', 'failed')}")
+    return LintResult.model_validate(outcome["result"])
+
+
 @app.post('/api/v1/process-template-document')
 async def process_document_template(
     file: UploadFile = File(...),
@@ -972,6 +1073,8 @@ async def process_document_template(
     """
     file_path = None
     pdf_file_path = None
+    work_dir = None
+    keep_dir = False
 
     try:
         # Input validation
@@ -1048,11 +1151,9 @@ async def process_document_template(
         sanitized_filename = "".join(
             c for c in file.filename if c.isalnum() or c in '._-')
         base_name = os.path.splitext(sanitized_filename)[0]
-        file_path = f'temp/{sanitized_filename}'
-        pdf_file_path = f'temp/{base_name}.pdf'
-
-        # Ensure temp directory exists
-        os.makedirs('temp', exist_ok=True)
+        work_dir = new_request_dir()  # SC-U04: per-request scratch, removed in `finally` or after the response
+        file_path = f'{work_dir}/{sanitized_filename}'
+        pdf_file_path = f'{work_dir}/{base_name}.pdf'
 
         # Stage 1: File Upload and Validation
         try:
@@ -1061,11 +1162,11 @@ async def process_document_template(
             async with aiofiles.open(file_path, 'wb') as out_file:
                 while chunk := await file.read(1024):
                     file_size += len(chunk)
-                    if file_size > 50 * 1024 * 1024:  # 50MB limit
+                    if file_size > MAX_UPLOAD_BYTES:
                         raise FileProcessingError(
-                            message="File too large. Maximum size is 50MB",
+                            message=f"File too large. Maximum size is {MAX_UPLOAD_BYTES // (1024 * 1024)}MB",
                             error_type="file_too_large",
-                            details={"max_size_mb": 50,
+                            details={"max_size_mb": MAX_UPLOAD_BYTES // (1024 * 1024),
                                      "file_size_bytes": file_size}
                         )
                     await out_file.write(chunk)
@@ -1107,7 +1208,7 @@ async def process_document_template(
 
             # Perform linting
             logger.info(f"Starting template validation for {file.filename}")
-            lint_result = await linter_service.lint_docx_file(
+            lint_result = await lint_isolated(
                 file_content=file_content,
                 filename=file.filename,
                 options=linter_options
@@ -1203,182 +1304,24 @@ async def process_document_template(
                 }
             )
 
-        # Stage 2: Template Loading and Image Processing
-        try:
-            document = DocxTemplate(file_path)
-            logger.info("Template loaded successfully")
-
-            # Process images if provided
-            if images_data:
-                processed_images = process_images(images_data, document)
-                # Merge template data with processed images
-                context_data = template_data.copy()
-                context_data.update(processed_images)
-                logger.info(
-                    f"Context prepared with {len(context_data)} variables (including {len(processed_images)} images)")
-            else:
-                # Use template_data directly
-                context_data = template_data
-                logger.info(
-                    f"Context prepared with {len(context_data)} variables")
-
-        except Exception as e:
-            # Clean up uploaded file
-            if os.path.exists(file_path):
-                os.remove(file_path)
-
-            # Handle template errors
-            template_error = handle_template_error(e, file.filename)
-            return create_error_response(template_error, 400)
-
-        # Stage 3: Template Rendering with Data Injection
-        try:
-            # Create custom Jinja2 environment with configurable undefined behavior
-            # Choose undefined behavior: API parameter overrides environment variable
-            # Options: "silent" (default), "debug", "strict", "property_missing"
-            if api_undefined_behavior is not None:
-                undefined_behavior = api_undefined_behavior.lower()
-                logger.info(
-                    f"Using API-specified undefined behavior: {undefined_behavior}")
-            else:
-                undefined_behavior = os.environ.get(
-                    "UNDEFINED_BEHAVIOR", "silent").lower()
-                logger.info(
-                    f"Using environment-specified undefined behavior: {undefined_behavior}")
-
-            if undefined_behavior == "debug":
-                undefined_class = DebugChainableUndefined
-                logger.info(
-                    "Using DebugChainableUndefined - missing variables will show as [MISSING: variable_name] with full chaining support")
-            elif undefined_behavior == "silent":
-                undefined_class = SilentChainableUndefined
-                logger.info(
-                    "Using SilentChainableUndefined - missing variables will be empty with full chaining support")
-            elif undefined_behavior == "property_missing":
-                undefined_class = PropertyMissingChainableUndefined
-                logger.info(
-                    "Using PropertyMissingChainableUndefined - missing variables will show as '<property missing in json>' with full chaining support")
-            else:  # "strict" or any other value
-                undefined_class = StrictUndefined
-                logger.info(
-                    "Using StrictUndefined - missing variables will raise errors")
-
-            # Convert dictionary values to objects for dot notation access with proper undefined handling
-            # This helps when templates use {{data.field}} but data is sent as {"data": {"field": "value"}}
-            context_data_with_objects = {}
-            for key, value in context_data.items():
-                context_data_with_objects[key] = convert_dict_to_object(
-                    value, undefined_class)
-
-            logger.info(
-                "Context data prepared with dot notation support and undefined handling")
-
-            jinja_env = build_jinja_env(undefined_class)
-            logger.info(
-                f"Created Jinja2 environment with undefined class: {undefined_class}")
-            logger.info(f"Jinja2 environment undefined: {jinja_env.undefined}")
-
-            # CRITICAL FIX: Monkey patch jinja2.Template to use our undefined class
-            # docxtpl calls Template(src_xml) directly, bypassing our custom environment
-
-            from jinja2 import Template as OriginalTemplate
-
-            # Create a patched Template class that uses our undefined class
-            class PatchedTemplate(OriginalTemplate):
-                def __new__(cls, source, environment=None, **kwargs):
-                    # If no environment provided, create one with our undefined class
-                    if environment is None:
-                        environment = jinja_env  # Use our custom environment
-                    return super().__new__(cls)
-
-                def __init__(self, source, environment=None, **kwargs):
-                    # If no environment provided, create one with our undefined class
-                    if environment is None:
-                        environment = jinja_env  # Use our custom environment
-                    super().__init__(source, environment, **kwargs)
-
-            # Monkey patch jinja2.Template
-            import jinja2
-            original_template_class = jinja2.Template
-            jinja2.Template = PatchedTemplate
-
-            # Also patch it in docxtpl module
-            try:
-                import docxtpl.template
-                if hasattr(docxtpl.template, 'Template'):
-                    docxtpl.template.Template = PatchedTemplate
-                    logger.info("Patched docxtpl.template.Template")
-            except:
-                pass
-
-            logger.info(
-                f"Monkey patched jinja2.Template to use our environment with {undefined_class}")
-
-            # Test the undefined behavior before rendering
-            logger.info("Testing undefined behavior before rendering...")
-            test_undefined = undefined_class(name="test_var")
-            logger.info(f"Test undefined instance: {test_undefined}")
-            logger.info(f"Test undefined string: '{str(test_undefined)}'")
-
-            try:
-                # Debug: Check if jinja_env is being passed correctly
-                logger.info(
-                    f"About to call document.render with jinja_env: {jinja_env}")
-                logger.info(f"jinja_env.undefined: {jinja_env.undefined}")
-
-                # Render template with context data (includes images if provided)
-                logger.info(
-                    "Starting document.render() with monkey patched environment...")
-                document.render(context_data_with_objects, jinja_env)
-            finally:
-                # Restore original Template class
-                jinja2.Template = original_template_class
-                try:
-                    if hasattr(docxtpl.template, 'Template'):
-                        docxtpl.template.Template = original_template_class
-                        logger.info("Restored docxtpl.template.Template")
-                except:
-                    pass
-                logger.info("Restored original jinja2.Template")
-            logger.info("Template rendered successfully")
-
-        except Exception as e:
-            # Log the actual error for debugging
-            logger.error(
-                f"Template rendering error: {type(e).__name__}: {str(e)}")
-            logger.error(
-                f"Template rendering traceback: {traceback.format_exc()}")
-
-            # Handle the template error first
-            template_error = handle_template_error(e, file.filename)
-
-            # Clean up files after error handling
-            for cleanup_path in [file_path]:
-                if cleanup_path and os.path.exists(cleanup_path):
-                    os.remove(cleanup_path)
-
-            return create_error_response(template_error, 400)
-
-        # Stage 4: Save Rendered Document
-        try:
-            document.save(file_path)
-            logger.info("Rendered document saved successfully")
-
-        except Exception as e:
-            # Clean up files
-            for cleanup_path in [file_path]:
-                if cleanup_path and os.path.exists(cleanup_path):
-                    os.remove(cleanup_path)
-
-            error = FileProcessingError(
-                message=f"Failed to save rendered document: {str(e)}",
-                error_type="document_save_error",
-                details={
-                    "file_path": file_path,
-                    "error": str(e)
-                }
-            )
-            return create_error_response(error, 500)
+        # Stages 2-4 (load, render, save) run in an isolated worker: the template is attacker-influenced code (SC-U04/U05).
+        outcome = await run_isolated({
+            "kind": "render", "file_path": file_path, "filename": file.filename, "data": template_data,
+            "images": images_data, "undefined_behavior": api_undefined_behavior,
+        })
+        if not outcome.get("ok"):
+            if outcome.get("kind") == "timeout":
+                return create_error_response(TemplateProcessingError(
+                    message="Template processing exceeded the time limit and was stopped",
+                    error_type="render_timeout",
+                    details={"timeout_seconds": outcome.get("timeout_s"), "suggestion": "Simplify loops and nested expressions in the template"}), 422)
+            if outcome.get("kind") in ("crash", "bad_job"):
+                return create_error_response(TemplateProcessingError(
+                    message="Template processing failed in the isolated worker",
+                    error_type="render_worker_failed",
+                    details={"signal": outcome.get("signal"), "suggestion": "The template may exceed memory limits"}), 422)
+            err = outcome["error"]
+            return create_error_response(DocumentProcessingError(err["message"], err["error_type"], err.get("details")), outcome.get("status", 400))
 
         # Stage 5: PDF Conversion with Gotenberg
         try:
@@ -1519,11 +1462,13 @@ async def process_document_template(
             )
             return create_error_response(error, 500)
 
-        # Success: Return PDF file
+        # Success: Return PDF file; the scratch directory is removed once the response has been sent
+        keep_dir = True
         return FileResponse(
             pdf_file_path,
             media_type='application/pdf',
-            filename=f"{base_name}.pdf"
+            filename=f"{base_name}.pdf",
+            background=BackgroundTask(remove_dir, work_dir)
         )
 
     except DocumentProcessingError as e:
@@ -1541,13 +1486,14 @@ async def process_document_template(
             error_type="unexpected_error",
             details={
                 "error": str(e),
-                "error_class": type(e).__name__,
-                "traceback": traceback.format_exc()
+                "error_class": type(e).__name__
             }
         )
         return create_error_response(error, 500)
 
     finally:
+        if work_dir and not keep_dir:
+            remove_dir(work_dir)
         # Clean up temporary files (except the final PDF which FastAPI will handle)
         cleanup_files = []
         if file_path and file_path != pdf_file_path:
