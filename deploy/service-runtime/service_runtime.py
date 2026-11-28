@@ -100,6 +100,8 @@ def semantic_errors(m: dict, today: dt.date | None = None) -> list[str]:
         if w["control"].startswith("SC-U"):
             errs.append(f"{w['control']} cannot be waived (untrusted-input class)")
     net = m.get("network") or {}
+    if len(net.get("dependencies") or []) > 1:
+        errs.append("more than one dependency: Dokku attaches one network per attach property, so a service can join one dependency network (needs a plugin hook for more)")
     if net.get("egress"):
         errs.append("egress destinations need the egress gateway, which is not deployed yet (stage 2): refusing to apply")
     return errs
@@ -156,8 +158,10 @@ def plan(m: dict) -> list[list[str]]:
     if m["exposure"] == "internal":
         cmds.append(["dokku", "proxy:disable", app])  # only run when the proxy is enabled (see apply)
     net_cfg = m.get("network") or {}
-    for other in sorted(set(net_cfg.get("callers") or []) | set(net_cfg.get("dependencies") or [])):
-        cmds.append(["dokku", "network:set", other, "attach-post-create", net])
+    deps = net_cfg.get("dependencies") or []
+    cmds.append(["dokku", "network:set", app, "attach-post-create"] + ([f"{deps[0]}-net"] if deps else []))
+    for caller in sorted(net_cfg.get("callers") or []):
+        cmds.append(["dokku", "network:set", caller, "attach-post-create", net])
     return cmds
 
 
@@ -182,8 +186,8 @@ def apply(m: dict, log: Callable[[str], None] = print) -> dict:
                 sh(argv, check=True)
                 log("disabled proxy")
             continue
-        if argv[0] == "dokku" and argv[1] == "network:set" and argv[2] != app:
-            continue  # callers handled below
+        if argv[0] == "dokku" and argv[1] == "network:set" and (argv[2] != app or argv[3] == "attach-post-create"):
+            continue  # own attach-post-create and the callers are handled below
         sh(argv, check=True)
     # prune secret-like env of the service: declared secrets are files, nothing secret-like may be in the environment (SC-B10)
     _, keys = sh(["dokku", "config:keys", app], check=True)
@@ -194,10 +198,17 @@ def apply(m: dict, log: Callable[[str], None] = print) -> dict:
         done["pruned_env"] = pruned
         log(f"removed secret-like env from {app}: {', '.join(pruned)}")
     net_cfg = m.get("network") or {}
-    for other in sorted(set(net_cfg.get("callers") or []) | set(net_cfg.get("dependencies") or [])):
-        rc, apps = sh(["dokku", "apps:exists", other])
+    deps = net_cfg.get("dependencies") or []
+    # The callee owns the network. A service joins the network of its (single) dependency through its OWN attach-post-create;
+    # each caller joins this service's network through the caller's attach-post-create.
+    _, own_pc = sh(["dokku", "network:report", app, "--network-attach-post-create"])
+    want_pc = f"{deps[0]}-net" if deps else ""
+    if own_pc.strip() != want_pc:
+        sh(["dokku", "network:set", app, "attach-post-create"] + ([want_pc] if want_pc else []), check=True)
+    for other in sorted(net_cfg.get("callers") or []):
+        rc, _ = sh(["dokku", "apps:exists", other])
         if rc != 0:
-            raise RuntimeError(f"declared caller/dependency {other!r} is not an app on this host")
+            raise RuntimeError(f"declared caller {other!r} is not an app on this host")
         # Dokku attach properties take ONE network each. The service network goes into attach-post-create, so the caller's own
         # attach-post-deploy (e.g. app-network) stays untouched; a caller that already uses attach-post-create for another network
         # cannot join a second service network this way.
@@ -215,6 +226,20 @@ def apply(m: dict, log: Callable[[str], None] = print) -> dict:
         rc, cid = sh(["docker", "ps", "-q", "--filter", f"label=com.dokku.app-name={other}"])
         for c in cid.split():
             sh(["docker", "network", "connect", "--alias", f"{other}.web", net, c])  # live attach; harmless if already connected
+    # live: join the dependency network now (the persistent setting above applies from the next container on)
+    if deps:
+        rc, cid = sh(["docker", "ps", "-q", "--filter", f"label=com.dokku.app-name={app}"])
+        for c in cid.split():
+            sh(["docker", "network", "connect", "--alias", f"{app}.web", f"{deps[0]}-net", c])
+    # members that are not this service or a declared caller must not share its network (an earlier topology may have left some)
+    allowed = {app} | set(net_cfg.get("callers") or [])
+    rc, out = sh(["docker", "network", "inspect", net])
+    if rc == 0:
+        for c in (json.loads(out)[0].get("Containers") or {}).values():
+            if app_of(c["Name"]) not in allowed:
+                sh(["docker", "network", "disconnect", "-f", net, c["Name"]])
+                done.setdefault("disconnected", []).append(c["Name"])
+                log(f"disconnected {c['Name']} from {net}")
     return done
 
 
@@ -293,7 +318,9 @@ def check(m: dict, container: str, expect_layers: list[str] | None = None) -> li
     ports = ins["NetworkSettings"].get("Ports") or {}
     published = {k: v for k, v in ports.items() if v}
     nname = net_name(m)
-    r("SC-B07", nets == [nname] and not published and not hc.get("PortBindings"), f"networks={nets} published={list(published)}")
+    deps = (m.get("network") or {}).get("dependencies") or []
+    expected_nets = sorted([nname] + [f"{d}-net" for d in deps])
+    r("SC-B07", nets == expected_nets and not published and not hc.get("PortBindings"), f"networks={nets} expected={expected_nets} published={list(published)}")
 
     internal = True
     members_ok = True
@@ -304,7 +331,9 @@ def check(m: dict, container: str, expect_layers: list[str] | None = None) -> li
         except RuntimeError:
             ni = {"Internal": False, "Containers": {}}
         internal = internal and bool(ni.get("Internal"))
-        allowed = {app} | set((m.get("network") or {}).get("callers") or []) | set((m.get("network") or {}).get("dependencies") or [])
+        allowed = {app} | set((m.get("network") or {}).get("callers") or [])
+        if n != nname:  # a dependency's network belongs to the dependency; its own check covers who else is on it
+            continue
         for c in (ni.get("Containers") or {}).values():
             member_names.append(c["Name"])
             if app_of(c["Name"]) not in allowed:
@@ -316,6 +345,10 @@ def check(m: dict, container: str, expect_layers: list[str] | None = None) -> li
     declared = {s["name"] for s in m.get("secrets") or []}
     have = {x["Destination"].rsplit("/", 1)[1] for x in mounts if x["Destination"].startswith("/run/secrets/")}
     r("SC-B10", not leaked and have == declared, f"secret-like env names={leaked} mounted secrets={sorted(have)} declared={sorted(declared)}")
+
+    if m["auth"]["inbound"] == "pair-network":
+        r("SC-B09", members_ok and len((m.get("network") or {}).get("callers") or []) == 1,
+          f"pair-network: own network members={sorted(member_names)} (only this service and its single caller)")
 
     if expect_layers:
         img = json.loads(sh(["docker", "image", "inspect", ins["Image"]], check=True)[1])[0]
@@ -329,7 +362,7 @@ def check(m: dict, container: str, expect_layers: list[str] | None = None) -> li
 
     if m["inputs"] == "untrusted":
         r("SC-U01", internal and not (m.get("network") or {}).get("egress"), f"internal-only networks={internal}")
-        r("SC-U02", internal and members_ok and nets == [nname], f"networks={nets} members={sorted(member_names)} allowed-only={members_ok}")
+        r("SC-U02", internal and members_ok and nets == expected_nets, f"networks={nets} members of own network={sorted(member_names)} allowed-only={members_ok}")
         vols = [x for x in mounts if x["Type"] == "volume"]
         r("SC-U03", not vols and len(declared) <= 1, f"volumes={[v['Name'] for v in vols]} secrets={sorted(declared)}")
     return out
@@ -416,7 +449,10 @@ anon = {(m, p): code(m, p) for m, p in (("GET", "/"), ("GET", "/version"), ("GET
 bad = {f"{m} {p}": c for (m, p), c in anon.items() if c not in (401, 403)}
 badtok = code("GET", "/version", headers={"Authorization": "Bearer not-a-valid-token"})
 health = code("GET", cfg["health_path"])
-add("SC-B09", not bad and badtok in (401, 403) and health == 200, f"anonymous non-401/403={bad} wrong-token={badtok} health={health}")
+if cfg["auth"] == "pair-network":
+    add("SC-B09", True, "pair-network: no in-container authentication; membership of the dedicated network is verified by the host check")
+else:
+    add("SC-B09", not bad and badtok in (401, 403) and health == 200, f"anonymous non-401/403={bad} wrong-token={badtok} health={health}")
 # dependency version floors (fast lane)
 from importlib import metadata
 def vt(s): return tuple(int(x) for x in __import__("re").findall(r"\d+", s)[:4])
@@ -439,6 +475,7 @@ def probe(m: dict, container: str, floors: dict[str, str] | None = None, foreign
         "port": m["health"]["port"],
         "health_path": m["health"]["path"],
         "secrets": [s["name"] for s in m.get("secrets") or []],
+        "auth": m["auth"]["inbound"],
         "secret_re": SECRET_ENV_RE.pattern,
         "secret_allow": sorted(SECRET_ENV_ALLOW),
         "foreign_hosts": foreign_hosts or [],
