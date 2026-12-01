@@ -122,6 +122,9 @@ def waived(m: dict, control: str) -> dict | None:
     return None
 
 
+RESTART_POLICY = "unless-stopped"
+
+
 def net_name(m: dict) -> str:
     return f"{m['service']}-net"
 
@@ -132,7 +135,10 @@ def docker_options(m: dict) -> list[str]:
     uid = r["user"]
     opts = [f"--user {uid}:{uid}", "--read-only", "--cap-drop ALL", "--security-opt no-new-privileges",
             # Attach through a run option: Dokku's `initial-network` is also applied to image builds, which BuildKit rejects.
-            f"--network {net_name(m)}", f"--network-alias {m['service']}.web"]
+            f"--network {net_name(m)}", f"--network-alias {m['service']}.web",
+            # Dokku keeps the restart policy as a deploy option, so it has to be rendered here: `ps:set restart-policy`
+            # is lost when the options are cleared.
+            f"--restart={RESTART_POLICY}"]
     for t in r.get("tmpfs") or []:
         opts.append(f"--tmpfs {t['path']}:rw,noexec,nosuid,nodev,size={t['size_mb']}m,uid={uid},gid={uid},mode=1700")
     lim = r["limits"]
@@ -151,7 +157,6 @@ def plan(m: dict) -> list[list[str]]:
         ["dokku", "network:set", app, "initial-network"],  # unset: the network is attached by the --network run option
         ["dokku", "network:set", app, "attach-post-deploy", ""],
         ["dokku", "network:set", app, "bind-all-interfaces", "false"],
-        ["dokku", "ps:set", app, "restart-policy", "unless-stopped"],
         ["dokku", "docker-options:clear", app, "deploy"],
     ]
     cmds += [["dokku", "docker-options:add", app, "deploy", o] for o in docker_options(m)]
@@ -356,6 +361,9 @@ def check(m: dict, container: str, expect_layers: list[str] | None = None) -> li
         r("SC-B11", got[: len(expect_layers)] == expect_layers, f"image layers match CI build: {got[: len(expect_layers)] == expect_layers}")
     else:
         out.append(res("SC-B11", "error", "no expected layers supplied; image provenance not verifiable here", m))
+
+    restart = (hc.get("RestartPolicy") or {}).get("Name") or "no"
+    r("SC-B14", restart in (RESTART_POLICY, "always"), f"restart policy={restart} expected={RESTART_POLICY}")
 
     logt = (hc.get("LogConfig") or {}).get("Type")
     r("SC-B12", logt not in (None, "none"), f"log driver={logt} (off-host shipping is reviewed, not checked here)")
