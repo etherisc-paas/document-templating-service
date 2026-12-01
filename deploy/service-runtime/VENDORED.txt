@@ -1,3 +1,3 @@
-Vendored from etherisc-paas/security scripts/service-runtime at 7eefadc
-tool-sha256: 928b0f26de2c5b885556dfe74af02adddd9f725397fdbd092f3ba26a0f7e55f2
+Vendored from etherisc-paas/security scripts/service-runtime at 5e643de
+tool-sha256: 979171722e5e8dc4bb647e5cdefe6f2d101be3db1d7695489e5b7b8e4a2be0f2
 Do not edit here; change the tool in etherisc-paas/security and vendor again.
