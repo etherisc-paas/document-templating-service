@@ -36,7 +36,7 @@ jobs:
       - name: Runtime manifest is valid
         run: python deploy/service-runtime/service_runtime.py validate service.runtime.yaml
       - name: Hardening and sandbox tests
-        run: python -m pytest -q -p no:cacheprovider tests/test_hardening.py tests/test_sandbox_security.py
+        run: python -m pytest -q -p no:cacheprovider tests/test_hardening.py tests/test_sandbox_security.py tests/test_template_policy.py tests/test_light_worker.py
       - name: Build image
         run: docker build --build-arg REVISION=${{ github.sha }} -t document-processor:ci .
       - name: Smoke test under the production runtime profile (render a PDF, anonymous rejected, conformance + probe)

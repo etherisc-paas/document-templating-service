@@ -22,6 +22,7 @@ from jinja2.sandbox import ImmutableSandboxedEnvironment
 from pydantic import BaseModel
 
 from models.schemas import LintOptions
+from template_policy import PolicyEnvironment, TemplatePolicyError
 from services.docx_linter import DocxJinjaLinterService
 
 logger = logging.getLogger(__name__)
@@ -96,9 +97,11 @@ def build_jinja_env(undefined_class):
     MUST be sandboxed: templates are untrusted input. A plain Environment lets a template
     reach os/subprocess via e.g. cycler.__init__.__globals__ and run shell commands as root
     (incident 2026-11-15). The immutable sandbox blocks underscore attributes, unsafe
-    callables and mutation of containers.
+    callables and mutation of containers. On top of that PolicyEnvironment (template_policy.py)
+    refuses every template that uses more than variables, attribute access, loops and simple
+    conditions, before anything is rendered, and has no Jinja globals (cycler, range, dict, ...).
     """
-    return ImmutableSandboxedEnvironment(undefined=undefined_class)
+    return PolicyEnvironment(undefined=undefined_class)
 
 def convert_dict_to_object(data, undefined_class=None):
     """Recursively convert dictionaries to objects for dot notation access"""
@@ -237,6 +240,12 @@ class ImageData(BaseModel):
 
 def handle_template_error(e: Exception, file_path: str) -> TemplateProcessingError:
     """Convert Jinja2/docxtpl errors to structured template errors"""
+    if isinstance(e, TemplatePolicyError):
+        return TemplateProcessingError(
+            message=f"Template not accepted: {e}. Templates may only use variables, attribute access, loops and simple conditions.",
+            error_type="template_policy_violation",
+            details={"file": file_path, "violations": e.violations},
+        )
     if isinstance(e, TemplateSyntaxError):
         return TemplateProcessingError(
             message=f"Template syntax error: {str(e)}",
