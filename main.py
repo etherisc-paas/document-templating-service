@@ -31,6 +31,7 @@ from services.docx_linter import DocxJinjaLinterService
 from services.markdown_formatter import create_lint_report_markdown
 from starlette.background import BackgroundTask
 
+import isolation
 from isolation import run_isolated
 from scratch import new_request_dir, remove_dir, sweep
 from security import AuthAndLimitsMiddleware
@@ -215,6 +216,17 @@ app = FastAPI(
     docs_url=None, redoc_url=None, openapi_url=None,  # SC-B09: no anonymous API documentation
 )
 app.add_middleware(AuthAndLimitsMiddleware)
+
+
+@app.on_event("startup")
+async def _start_isolation_worker():
+    """Start the pre-warmed worker now, so the first document does not wait for it (failure is not fatal: jobs fall back to a new process)."""
+    await isolation.start()
+
+
+@app.on_event("shutdown")
+async def _stop_isolation_worker():
+    isolation.shutdown()
 
 
 SERVICE_STATUS = {'status': 'Service is healthy !'}
