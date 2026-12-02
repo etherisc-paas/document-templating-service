@@ -22,7 +22,7 @@ RUN pip install --no-warn-script-location -r requirements.txt \
  && mkdir -p /code/temp
 
 # Only what the service needs: no tests, fixtures, docs, examples. Code is owned by root and not writable by the service user.
-COPY main.py utils.py security.py scratch.py isolation.py isolated_worker.py ./
+COPY main.py core.py template_policy.py utils.py security.py scratch.py isolation.py isolated_worker.py zygote.py ./
 COPY models ./models
 COPY services ./services
 RUN python -m compileall -q /code
