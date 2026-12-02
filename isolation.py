@@ -47,7 +47,9 @@ def _limits(timeout_s: float):
 
 
 def _worker_env() -> Dict[str, str]:
-    keep = ("PATH", "LANG", "LC_ALL", "SCRATCH_DIR", "UNDEFINED_BEHAVIOR", "LOG_LEVEL", "TZ")
+    keep = ("PATH", "LANG", "LC_ALL", "SCRATCH_DIR", "UNDEFINED_BEHAVIOR", "LOG_LEVEL", "TZ",
+            # settings of the template policy (template_policy.py): the worker reads them when it starts
+            "TEMPLATE_POLICY", "TEMPLATE_ALLOWED_FILTERS", "TEMPLATE_ALLOWED_TESTS", "TEMPLATE_MAX_NODES", "TEMPLATE_MAX_DEPTH", "TEMPLATE_MAX_LOOP_DEPTH")
     env = {k: os.environ[k] for k in keep if k in os.environ}
     env.update(HOME="/tmp", PYTHONDONTWRITEBYTECODE="1", MALLOC_ARENA_MAX="2", PYTHONPATH=APP_DIR)
     return env

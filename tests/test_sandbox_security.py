@@ -3,10 +3,11 @@
 Templates are attacker-controlled input; the render environment must be sandboxed.
 """
 import pytest
-from jinja2 import Undefined
+from jinja2 import Undefined, UndefinedError
 from jinja2.sandbox import SecurityError
 
 import main
+from template_policy import TemplatePolicyError
 
 PAYLOADS = [
     "{{ cycler.__init__.__globals__.os.popen('id').read() }}",
@@ -19,8 +20,19 @@ PAYLOADS = [
 
 @pytest.mark.parametrize("payload", PAYLOADS)
 def test_template_cannot_reach_os(payload):
+    """First line of defence: the template policy refuses the template before it is rendered."""
     env = main.build_jinja_env(Undefined)
-    with pytest.raises(SecurityError):
+    with pytest.raises((TemplatePolicyError, SecurityError)):
+        env.from_string(payload).render()
+
+
+@pytest.mark.parametrize("payload", PAYLOADS)
+def test_sandbox_alone_still_blocks(payload, monkeypatch):
+    """Second line of defence: even with the policy switched off, the sandbox stops the payloads (defence in depth)."""
+    monkeypatch.setenv("TEMPLATE_POLICY", "off")
+    env = main.build_jinja_env(Undefined)
+    # SecurityError from the sandbox, or UndefinedError because the Jinja globals (cycler, lipsum, ...) no longer exist: either way nothing runs
+    with pytest.raises((SecurityError, UndefinedError)):
         env.from_string(payload).render()
 
 

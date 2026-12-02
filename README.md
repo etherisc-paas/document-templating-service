@@ -70,3 +70,21 @@ This project is licensed under the MIT License - see the [LICENSE](LICENSE) file
 ---
 
 > 💡 **Need help?** Check the [documentation](docs/) or open an issue!
+
+## Template policy (what a template may contain)
+
+Templates are untrusted input. Before anything is rendered, every piece of template source that docxtpl hands to Jinja (document, headers,
+footers) is checked against a **whitelist over the Jinja syntax tree** (`template_policy.py`). Allowed: variables, attribute and item access
+(`{{ customer.address.city }}`, `{{ items[0] }}`), `for` loops (including `{%tr for ... %}` / `{%p for ... %}`), `if`/`elif`/`else`,
+comparisons, `and`/`or`/`not`, `+ - / // %`, `~`, inline `if`, a short list of harmless filters (`default`, `length`, `upper`, `lower`,
+`title`, `round`, ...) and tests (`defined`, `none`, `odd`, ...). Everything else is refused with HTTP 400 and
+`error_type: template_policy_violation` plus a short list of the violations (never the whole payload): calls of any kind, macros, imports,
+includes, `extends`, `set`, `with`, filter blocks, names or attributes that start with an underscore, the Jinja globals
+(`cycler`, `joiner`, `namespace`, `lipsum`, `range`, `dict`, `self`), `*` and `**`, dict literals, other filters, and templates that are
+too large or nested too deeply. The Jinja environment has no globals at all.
+
+`TEMPLATE_POLICY=enforce` (default) | `audit` (log only, for a roll-out) | `off`; `TEMPLATE_ALLOWED_FILTERS` and `TEMPLATE_ALLOWED_TESTS`
+are comma-separated lists; `TEMPLATE_MAX_NODES` (20000), `TEMPLATE_MAX_DEPTH` (30), `TEMPLATE_MAX_LOOP_DEPTH` (4).
+Why: in November 2026 an attacker uploaded Word templates with Jinja code that reached `os.popen` through `cycler.__init__.__globals__`.
+The sandbox stops that; the policy makes sure such a template is not even accepted. The real templates of the callers (Desk invoices
+and offers, Verde policy documents) use only variables and table loops.

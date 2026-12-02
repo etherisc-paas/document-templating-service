@@ -108,7 +108,7 @@ def test_a_job_sees_nothing_of_the_previous_one(tmp_path):
 
 def test_runaway_template_is_killed_at_the_timeout_and_nothing_is_left(tmp_path, monkeypatch):
     monkeypatch.setenv("TEMPLATE_POLICY", "off")  # these tests need a template the policy would refuse; the helper inherits this setting
-    job = render_job(tmp_path, "{% for a in range(99999) %}{% for b in range(99999) %}{% endfor %}{% endfor %}", {})
+    job = render_job(tmp_path, "{% for a in big %}{% for b in big %}{% endfor %}{% endfor %}", {"big": list(range(100000))})  # runs "forever" without needing range()
     run({"kind": "bad_job"})
     zpid = isolation._zy.proc.pid
     t0 = time.time()
@@ -122,7 +122,7 @@ def test_runaway_template_is_killed_at_the_timeout_and_nothing_is_left(tmp_path,
 
 def test_a_job_process_killed_from_outside_is_reported_as_a_crash(tmp_path, monkeypatch):
     monkeypatch.setenv("TEMPLATE_POLICY", "off")
-    job = render_job(tmp_path, "{% for a in range(99999) %}{% for b in range(99999) %}{% endfor %}{% endfor %}", {})
+    job = render_job(tmp_path, "{% for a in big %}{% for b in big %}{% endfor %}{% endfor %}", {"big": list(range(100000))})  # runs "forever" without needing range()
     run({"kind": "bad_job"})
     zpid = isolation._zy.proc.pid
 
