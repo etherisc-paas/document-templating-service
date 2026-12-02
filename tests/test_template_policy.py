@@ -218,3 +218,15 @@ def test_render_refuses_a_payload_in_the_second_paragraph_or_a_table(tmp_path):
     make_docx(f, ["harmless {{ a }}"], [["{{ ''.__class__.__mro__ }}"]])
     result = core.render_document({"file_path": str(f), "filename": "evil2.docx", "data": {"a": 1}})
     assert result["ok"] is False and result["error"]["error_type"] == "template_policy_violation"
+
+
+def test_the_worker_receives_the_policy_settings_but_no_secrets(monkeypatch):
+    """The worker runs with a filtered environment; the policy settings must get through, secrets must not."""
+    import isolation
+
+    monkeypatch.setenv("TEMPLATE_POLICY", "audit")
+    monkeypatch.setenv("TEMPLATE_ALLOWED_FILTERS", "default,length")
+    monkeypatch.setenv("DOCUMENT_PROCESSOR_TOKEN", "secret")
+    env = isolation._worker_env()
+    assert env["TEMPLATE_POLICY"] == "audit" and env["TEMPLATE_ALLOWED_FILTERS"] == "default,length"
+    assert "DOCUMENT_PROCESSOR_TOKEN" not in env
